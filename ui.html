@@ -280,6 +280,18 @@ window.onShow = () => {
 };
 window.setQuery = v => { q.value = v; doSearch(); };
 
+// Kalles fra Python når indeksen er oppdatert – henter treffene på nytt og beholder markeringen
+window.refreshResults = async () => {
+  if (!q.value.trim()) return;
+  const cur = items[sel], keep = cur ? cur.kind + '|' + cur.title : null;
+  const v = q.value, my = ++seq;
+  const list = await pywebview.api.search(v);
+  if (my !== seq) return;
+  render(list || [], v);
+  const i = keep ? items.findIndex(it => it.kind + '|' + it.title === keep) : -1;
+  if (i > 0) { sel = i; paint(); }
+};
+
 window.addEventListener('pywebviewready', async () => {
   const c = await pywebview.api.config();
   document.documentElement.style.setProperty('--accent', c.accent);

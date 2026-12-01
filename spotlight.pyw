@@ -372,23 +372,96 @@ SKIP_WORDS = ("uninstall", "avinstaller", "readme", "documentation", "website", 
 SKIP_DIRS = {"node_modules", "__pycache__", "venv", ".venv", "appdata", "$recycle.bin", "site-packages", ".git"}
 
 
+def app_roots():
+    return [
+        os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), r"Microsoft\Windows\Start Menu\Programs"),
+        os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs"),
+    ]
+
+
+kernel32.FindFirstChangeNotificationW.restype = wt.HANDLE
+kernel32.FindFirstChangeNotificationW.argtypes = [wt.LPCWSTR, wt.BOOL, wt.DWORD]
+kernel32.FindNextChangeNotification.argtypes = [wt.HANDLE]
+kernel32.WaitForMultipleObjects.restype = wt.DWORD
+kernel32.WaitForMultipleObjects.argtypes = [wt.DWORD, ctypes.POINTER(wt.HANDLE), wt.BOOL, wt.DWORD]
+
+
+def watch_dirs(paths, on_change):
+    """Ber Windows si fra når filer/mapper opprettes, slettes eller får nytt navn (rekursivt).
+    paths: [(type, mappe)] – on_change(type) kalles ved hver endring."""
+    handles, kinds = [], []
+    for kind, p in paths:
+        h = kernel32.FindFirstChangeNotificationW(p, True, 0x1 | 0x2)   # FILE_NAME | DIR_NAME
+        if h and h != wt.HANDLE(-1).value:
+            handles.append(h)
+            kinds.append(kind)
+    if not handles:
+        return
+    arr = (wt.HANDLE * len(handles))(*handles)
+    while True:
+        r = kernel32.WaitForMultipleObjects(len(handles), arr, False, 10000)
+        if r < len(handles):
+            on_change(kinds[r])
+            kernel32.FindNextChangeNotification(handles[r])
+
+
+KNOWN_FOLDERS = (
+    "B4BFCC3A-DB2C-424C-B029-7FE99A87C641",   # Skrivebord
+    "FDD39AD0-238F-46AF-ADB4-6C85480369C7",   # Dokumenter
+    "374DE290-123F-4565-9164-39C4925E467B",   # Nedlastinger
+    "33E28130-4E1E-4676-835A-98395C3BC3BB",   # Bilder
+    "4BD8D571-6D19-48D3-BE97-422220080E43",   # Musikk
+    "18989B1D-99B5-455B-841C-AB7C74E4DDFC",   # Videoer
+)
+
+
+def known_folder(guid):
+    """Den ekte plasseringen (f.eks. når Skrivebord er flyttet til OneDrive)."""
+    p = ctypes.c_void_p()
+    if shell32.SHGetKnownFolderPath(ctypes.byref(_guid(guid)), 0, None, ctypes.byref(p)) != 0:
+        return None
+    try:
+        return ctypes.wstring_at(p.value)
+    finally:
+        ole32.CoTaskMemFree(p)
+
+
+def file_roots():
+    home = os.path.expanduser("~")
+    roots = [known_folder(g) for g in KNOWN_FOLDERS]
+    roots += [os.path.join(home, s) for s in ("Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos")]
+    roots += [os.environ.get(v) for v in ("OneDrive", "OneDriveCommercial", "OneDriveConsumer")]
+    out, seen = [], set()
+    for r in roots:                         # fjern duplikater og mapper som ligger inni en annen
+        if r and os.path.isdir(r) and r.lower() not in seen:
+            seen.add(r.lower())
+            out.append(os.path.normpath(r))
+    return [r for r in out if not any(r.lower().startswith(o.lower() + os.sep) for o in out if o != r)]
+
+
 class Index:
     def __init__(self):
         self.apps, self.files = [], []
+        self.apps_at = self.files_at = 0.0
         self.lock = threading.Lock()
 
-    def refresh(self):
-        apps, files = self._index_apps(), self._index_files()
+    def refresh_apps(self):
+        apps = self._index_apps()
         with self.lock:
-            self.apps, self.files = apps, files
+            self.apps, self.apps_at = apps, time.time()
+
+    def refresh_files(self):
+        files = self._index_files()
+        with self.lock:
+            self.files, self.files_at = files, time.time()
+
+    def refresh(self):
+        self.refresh_apps()
+        self.refresh_files()
 
     def _index_apps(self):
         found = {}
-        roots = [
-            os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), r"Microsoft\Windows\Start Menu\Programs"),
-            os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs"),
-        ]
-        for root in roots:
+        for root in app_roots():
             for dirpath, _, files in os.walk(root):
                 for f in files:
                     stem, ext = os.path.splitext(f)
@@ -413,10 +486,7 @@ class Index:
         return list(found.values())
 
     def _index_files(self):
-        home = os.path.expanduser("~")
-        roots = [os.path.join(home, s) for s in ("Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos")]
-        if os.environ.get("OneDrive"):
-            roots.append(os.environ["OneDrive"])
+        roots = file_roots()
         items, seen, limit = [], set(), 60000
 
         def walk(path, depth):
@@ -649,6 +719,8 @@ class Spotlight:
     def __init__(self, demo=None):
         self.demo = demo
         self._lnk_cache = {}
+        self._dirty = {"apps": 0.0, "files": 0.0}
+        self._first_change = {"apps": 0.0, "files": 0.0}
         self.index = Index()
         self.icons = IconCache()
         self.history = self._load_history()
@@ -729,6 +801,8 @@ class Spotlight:
     def show(self):
         if not self.hwnd:
             return
+        if time.time() - self.index.apps_at > 60 and not self._dirty["apps"]:
+            self._dirty["apps"] = time.time() - 1      # sjekk etter nye apper i bakgrunnen
         self.window.evaluate_js("reset()")
         self.height = 56
         self._place()
@@ -965,17 +1039,47 @@ class Spotlight:
     # ------------------------------------------------------- bakgrunn
 
     def _refresh(self):
+        self._update("apps")
+        self._update("files")
+
+    def _update(self, kind):
         try:
-            self.index.refresh()
-            for it in list(self.index.apps):          # forvarm app-ikoner
-                self.icons.get(it)
-        except Exception:
-            pass
+            t = time.time()
+            getattr(self.index, "refresh_" + kind)()
+            if kind == "apps":
+                for it in list(self.index.apps):      # forvarm app-ikoner
+                    self.icons.get(it)
+            print(time.strftime("%H:%M:%S"), f"oppdaterte {kind} ({time.time() - t:.1f} s)")
+            if self.visible:                          # vis nye treff med en gang
+                self.window.evaluate_js("window.refreshResults && refreshResults()")
+        except Exception as ex:
+            print("indeksering feilet:", repr(ex))
+
+    def _on_change(self, kind):
+        now = time.time()
+        if not self._dirty[kind]:
+            self._first_change[kind] = now
+        self._dirty[kind] = now
 
     def _index_loop(self):
+        """Holder indeksen fersk: reagerer på endringer i mappene, sjekker apper når
+        søket åpnes, og gjør en full gjennomgang hvert 5. minutt som sikkerhetsnett."""
+        self._refresh()
+        paths = [("apps", p) for p in app_roots() if os.path.isdir(p)] + [("files", p) for p in file_roots()]
+        threading.Thread(target=watch_dirs, args=(paths, self._on_change), daemon=True).start()
+        last_full = time.time()
         while True:
-            self._refresh()
-            time.sleep(600)
+            time.sleep(0.5)
+            now = time.time()
+            for kind in ("files", "apps"):
+                changed = self._dirty[kind]
+                # vent til endringene har roet seg, men aldri mer enn 3 s (OneDrive endrer ting hele tiden)
+                if changed and (now - changed > 0.8 or now - self._first_change[kind] > 3):
+                    self._dirty[kind] = 0.0
+                    self._update(kind)
+            if now - last_full > 300:
+                last_full = now
+                self._refresh()
 
     def _hotkey_thread(self):
         # Rett etter oppstart kan snarveien være midlertidig opptatt – prøv i opptil 2 minutter

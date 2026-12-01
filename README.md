@@ -6,6 +6,8 @@ En Spotlight-lignende søkelinje for Windows. Trykk **Ctrl+Mellomrom** hvor som 
 - Ekte app-ikoner og miniatyrbilder for bilder
 - Løs søking: `vsc` finner Visual Studio Code, `kalk` finner Kalkulator
 - Programmer du bruker ofte havner øverst
+- Alltid oppdatert: nye, slettede og flyttede filer og nye apper dukker opp i søket i løpet av sekunder
+- Åpne filplassering og kopier filbane rett fra søket
 - Kalkulator rett i søkefeltet: `2^10*3`, `12,5*4`
 - Åpne nettsider direkte (`vg.no`) eller søk på nettet
 - Skriv `apper` for å se alle programmer alfabetisk
@@ -80,3 +82,14 @@ Ikoner, historikk og feillogg lagres i `data/` ved siden av `spotlight.pyw`.
 - **`ui.html`** er grensesnittet, som vises i et rammeløst WebView2-vindu via pywebview.
 
 Vil du bruke en annen hurtigtast, endrer du `HOTKEY_MODS` og `HOTKEY_VK` øverst i `spotlight.pyw`.
+
+### Hvordan indeksen holder seg oppdatert
+
+- **Filer og mapper:** Windows varsler appen om endringer i Skrivebord, Dokumenter, Nedlastinger, Bilder, Musikk, Videoer og OneDrive (`FindFirstChangeNotification`). Indeksen oppdateres i løpet av noen sekunder.
+- **Apper:** Start-menyen overvåkes på samme måte, og appene sjekkes på nytt når søket åpnes hvis det er mer enn ett minutt siden sist.
+- **Live:** er søkevinduet åpent, oppdateres treffene med en gang.
+- **Sikkerhetsnett:** en full gjennomgang hvert 5. minutt.
+
+## Lisens
+
+[MIT](LICENSE)
